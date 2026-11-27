@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>HK Photoreal Pilot — 維港實景串流飛行測試</title>
+<script>
+  // Local Cesium build (npm package) so the pilot also runs where CDN access is proxied/blocked.
+  // On a normal machine you can swap these three URLs back to the unpkg CDN equivalents.
+  window.CESIUM_BASE_URL = "./node_modules/cesium/Build/Cesium/";
+</script>
+<script src="./node_modules/cesium/Build/Cesium/Cesium.js"></script>
+<link href="./node_modules/cesium/Build/Cesium/Widgets/widgets.css" rel="stylesheet" />
+<style>
+  html, body, #cesiumContainer { width:100%; height:100%; margin:0; padding:0; overflow:hidden; background:#0b1c26; }
+  #hud {
+    position:absolute; top:10px; left:10px; z-index:10; color:#eaf6ff;
+    font-family: ui-monospace, Menlo, Consolas, monospace; font-size:13px; line-height:1.55;
+    background:rgba(6,24,36,.78); border:1px solid rgba(140,200,230,.35); border-radius:8px; padding:10px 12px;
+    max-width:430px; white-space:pre-wrap;
+  }
+  #hud b { color:#8fd8ff; }
+  #attribution {
+    position:absolute; left:10px; bottom:10px; z-index:10; color:#dfeef7;
+    font-family: "PingFang HK","Microsoft JhengHei",sans-serif; font-size:12px;
+    background:rgba(6,24,36,.72); border-radius:6px; padding:6px 10px; max-width:92vw;
+  }
+  #title {
+    position:absolute; top:10px; right:12px; z-index:10; color:#fff; text-align:right;
+    font-family:"PingFang HK","Microsoft JhengHei",sans-serif;
+    text-shadow:0 1px 6px rgba(0,0,0,.7);
+  }
+  #title .t1 { font-size:18px; letter-spacing:.35em; }
+  #title .t2 { font-size:12px; opacity:.85; margin-top:2px; }
+</style>
+</head>
+<body>
+<div id="cesiumContainer"></div>
+<div id="hud">載入中…</div>
+<div id="title"><div class="t1">維港實景飛行</div><div class="t2">HK PHOTOREAL PILOT · PHOTOMESH STREAMING TEST</div></div>
+<div id="attribution">三維實景模型（三維可視化地圖・方格形式模型）資料來源：地政總署，經空間數據共享平台（CSDI）提供。© 地政總署，香港特別行政區政府。</div>
+
+<script>
+(function () {
+  const T0 = performance.now();
+  const DIRECT_URL = "https://data.map.gov.hk/api/3d-data/3dtiles/f2/tileset.json?key=3967f8f365694e0798af3e7678509421";
+  // When served by the local pilot server (server.js), go through its /hk3d/ reverse proxy
+  // (headless browsers in this VM cannot use the egress proxy directly). Elsewhere: direct.
+  const TILESET_URL = (location.hostname === "127.0.0.1" || location.hostname === "localhost")
+    ? "./hk3d/tileset.json?key=3967f8f365694e0798af3e7678509421" : DIRECT_URL;
+  const hud = document.getElementById("hud");
+
+  const M = {
+    tilesetUrl: TILESET_URL,
+    tilesetJsonMs: null,      // tileset.json + readyPromise resolved
+    firstFrameMs: null,       // first postRender after tileset added
+    tilesSettledMs: null,     // first time pending==0 && processing==0 after ready
+    tilesLoadedEvents: 0,
+    pending: -1, processing: -1,
+    fps: 0, frames: 0,
+    streamedMB: 0, resourceCount: 0,
+    cam: null, error: null, flying: false
+  };
+  window.__metrics = M;
+
+  Cesium.Ion.defaultAccessToken = ""; // no ion: ellipsoid terrain, no base imagery
+
+  let viewer;
+  try {
+    viewer = new Cesium.Viewer("cesiumContainer", {
+      baseLayer: false,
+      terrainProvider: new Cesium.EllipsoidTerrainProvider(),
+      animation: false, timeline: false, geocoder: false, homeButton: false,
+      sceneModePicker: false, navigationHelpButton: false, baseLayerPicker: false,
+      fullscreenButton: false, infoBox: false, selectionIndicator: false,
+      creditContainer: document.createElement("div")
+    });
+  } catch (e) {
+    M.error = "Viewer init failed: " + e.message;
+    hud.textContent = "WebGL 初始化失敗：" + e.message;
+    return;
+  }
+  const scene = viewer.scene;
+  scene.globe.show = false;               // photomesh carries its own terrain/buildings
+  scene.skyAtmosphere.show = true;
+  scene.backgroundColor = new Cesium.Color(0.55, 0.72, 0.82, 1.0);
+
+  // ---- FPS counter ----
+  let lastFpsT = performance.now();
+  scene.postRender.addEventListener(() => {
+    M.frames++;
+    const now = performance.now();
+    if (now - lastFpsT >= 1000) {
+      M.fps = Math.round(M.frames * 1000 / (now - lastFpsT));
+      M.frames = 0; lastFpsT = now;
+    }
+    if (M.firstFrameMs === null && M.tilesetJsonMs !== null) {
+      M.firstFrameMs = Math.round(now - T0);
+    }
+  });
+
+  // ---- Flight path: Victoria Harbour, west -> east ----
+  const PATH = [
+    { lon: 114.128, lat: 22.288, alt: 170 },
+    { lon: 114.150, lat: 22.293, alt: 155 },
+    { lon: 114.168, lat: 22.291, alt: 145 },  // 中環 / 金鐘對出
+    { lon: 114.185, lat: 22.292, alt: 150 },  // 灣仔 / 尖沙咀東
+    { lon: 114.205, lat: 22.296, alt: 160 },  // 北角 / 紅磡
+    { lon: 114.232, lat: 22.292, alt: 180 }   // 鯉魚門方向
+  ];
+  const FLIGHT_SECONDS = 150;
+  let flightStart = null;
+
+  function catmull(points, t) {
+    // simple smooth interpolation across waypoints (centripetal-ish via Catmull-Rom on lon/lat/alt)
+    const n = points.length - 1;
+    const f = Math.min(Math.max(t, 0), 0.999999) * n;
+    const i = Math.floor(f), u = f - i;
+    const p0 = points[Math.max(i - 1, 0)], p1 = points[i], p2 = points[Math.min(i + 1, n)], p3 = points[Math.min(i + 2, n)];
+    const cr = (a, b, c, d) => 0.5 * ((2 * b) + (-a + c) * u + (2 * a - 5 * b + 4 * c - d) * u * u + (-a + 3 * b - 3 * c + d) * u * u * u);
+    return { lon: cr(p0.lon, p1.lon, p2.lon, p3.lon), lat: cr(p0.lat, p1.lat, p2.lat, p3.lat), alt: cr(p0.alt, p1.alt, p2.alt, p3.alt) };
+  }
+
+  function flyStep(now) {
+    if (flightStart === null) flightStart = now;
+    const t = ((now - flightStart) / 1000 / FLIGHT_SECONDS) % 1.0;
+    const pos = catmull(PATH, t);
+    const ahead = catmull(PATH, Math.min(t + 0.01, 1));
+    const heading = Math.atan2(ahead.lon - pos.lon, ahead.lat - pos.lat); // rad, 0=north
+    viewer.camera.setView({
+      destination: Cesium.Cartesian3.fromDegrees(pos.lon, pos.lat, pos.alt),
+      orientation: { heading: heading, pitch: Cesium.Math.toRadians(-11), roll: 0 }
+    });
+    M.cam = { lon: +pos.lon.toFixed(5), lat: +pos.lat.toFixed(5), alt: Math.round(pos.alt) };
+    M.flying = true;
+    requestAnimationFrame(flyStep);
+  }
+
+  // ---- HUD + streamed-bytes accounting ----
+  function refreshHud() {
+    try {
+      const entries = performance.getEntriesByType("resource").filter(e => e.name.includes("data.map.gov.hk") || e.name.includes("/hk3d/"));
+      let bytes = 0;
+      for (const e of entries) bytes += (e.transferSize || e.encodedBodySize || 0);
+      M.streamedMB = +(bytes / 1048576).toFixed(2);
+      M.resourceCount = entries.length;
+    } catch (e) { /* resource timing may be capped; keep last */ }
+    hud.innerHTML =
+      "<b>狀態</b> " + (M.error ? "錯誤：" + M.error : (M.flying ? "飛行中（維港西→東）" : "等待 tiles 載入…")) + "\n" +
+      "<b>tileset.json 就緒</b> " + (M.tilesetJsonMs ?? "—") + " ms\n" +
+      "<b>第一幀</b> " + (M.firstFrameMs ?? "—") + " ms\n" +
+      "<b>起始視角 tiles 載齊</b> " + (M.tilesSettledMs ?? "—") + " ms\n" +
+      "<b>tile 載入事件</b> " + M.tilesLoadedEvents + " · 已載 tiles " + (M.tilesLoadedTotal ?? "—") + " · pending " + M.pending + " · processing " + M.processing + "\n" +
+      "<b>選中三角形</b> " + (M.triangles ?? "—") + " · 幾何 " + (M.geoMB ?? "—") + " MB · 紋理 " + (M.texMB ?? "—") + " MB\n" +
+      "<b>已串流（data.map.gov.hk）</b> " + M.streamedMB + " MB / " + M.resourceCount + " requests*\n" +
+      "<b>FPS</b> " + M.fps + "\n" +
+      "<b>鏡頭</b> " + (M.cam ? M.cam.lon + ", " + M.cam.lat + " · " + M.cam.alt + " m" : "—") + "\n" +
+      "* transferSize 受瀏覽器 Resource Timing 上限影響，可能低估";
+  }
+  setInterval(refreshHud, 500);
+
+  // ---- Load photomesh tileset ----
+  const SSE = parseInt(new URLSearchParams(location.search).get("sse") || "16", 10);
+  Cesium.Cesium3DTileset.fromUrl(TILESET_URL, {
+    maximumScreenSpaceError: SSE
+  }).then(tileset => {
+    M.tilesetJsonMs = Math.round(performance.now() - T0);
+    viewer.scene.primitives.add(tileset);
+    tileset.tileLoad.addEventListener(() => { M.tilesLoadedEvents++; });
+    // Cesium 1.124: the progress event is `loadProgress` (older name tileLoadProgressEvent is gone)
+    tileset.loadProgress.addEventListener((pending, processing) => {
+      M.pending = pending; M.processing = processing;
+      if (M.tilesSettledMs === null && pending === 0 && processing === 0 && M.tilesLoadedEvents > 0) {
+        M.tilesSettledMs = Math.round(performance.now() - T0);
+        // tiles visible at start view -> begin the harbour flight
+        requestAnimationFrame(flyStep);
+      }
+    });
+    // Poll tileset statistics (loaded tile count, triangles, geometry/texture bytes in GPU pipeline)
+    setInterval(() => {
+      try {
+        const s = tileset.statistics;
+        M.tilesLoadedTotal = s.numberOfLoadedTilesTotal;
+        M.tilesTotal = s.numberOfTilesTotal;
+        M.triangles = s.numberOfTrianglesSelected;
+        M.geoMB = +(s.geometryByteLength / 1048576).toFixed(2);
+        M.texMB = +(s.texturesByteLength / 1048576).toFixed(2);
+        if (M.pending < 0) { M.pending = s.numberOfPendingRequests; M.processing = s.numberOfTilesProcessing; }
+      } catch (e) { /* statistics not ready yet */ }
+    }, 500);
+    // start camera over the harbour, looking east
+    viewer.camera.setView({
+      destination: Cesium.Cartesian3.fromDegrees(PATH[0].lon, PATH[0].lat, PATH[0].alt),
+      orientation: { heading: Cesium.Math.toRadians(84), pitch: Cesium.Math.toRadians(-11), roll: 0 }
+    });
+    // safety: if progress event never settles in 90s, start flying anyway
+    setTimeout(() => { if (!M.flying) requestAnimationFrame(flyStep); }, 90000);
+  }).catch(e => {
+    M.error = "Tileset load failed: " + (e && e.message ? e.message : e);
+  });
+})();
+</script>
+</body>
+</html>
